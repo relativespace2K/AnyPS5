@@ -660,8 +660,10 @@ void CheckPublicationKeepsPageProtection() {
     auto* const executable = reinterpret_cast<void*>(base + 2 * Page);
     Require(::mprotect(readOnly, Page, PROT_READ) == 0, "cannot make a watched page read-only");
     Require(::mprotect(executable, Page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0, "cannot make a watched page executable");
+    const auto generation = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
     Require(GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, Pages * Page), "cannot begin a publication over pages with different protections");
     GuestWriteWatch::GuestWriteWatchEndPublication_nid_no_patch();
+    Require(GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix() > generation, "a completed publication did not change the permission generation");
     const auto readonly = HostMapping::Find(base + Page, "write tracking protection test");
     Require(readonly && readonly->readable && !readonly->writable, "a guarded publication made a read-only page writable");
     const auto executableMapping = HostMapping::Find(base + 2 * Page, "write tracking protection test");
@@ -2355,6 +2357,7 @@ void CheckImportKeepsReadTraps() {
         return true;
     }, false), "the import over a read-trapped range failed");
     Require(trappedInside == bytes, "an import took the read traps off its range");
+    Require(!GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(base, bytes), "a guarded publication started over a read-trapped range");
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(base, bytes);
     Require(static_cast<const volatile std::uint8_t*>(memory)[0] == 0x11, "an import ran the read trap resolver on the importing thread, which holds the write tracker lock the resolver's store takes");
 }

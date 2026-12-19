@@ -859,8 +859,19 @@ struct PageStates {
     }
 
     std::atomic<std::uint64_t> accessSerial{0};
+    std::atomic<std::uint64_t> publicationGeneration{0};
 
-    void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
+    std::uint64_t syncPublication() {
+        const auto current = GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix();
+        if (current != publicationGeneration.load(std::memory_order_acquire)) {
+            for (PageSpan* span : {&arena, &image, &window})
+                if (span->size != 0) span->forget(span->base, span->size);
+            publicationGeneration.store(current, std::memory_order_release);
+        }
+        return current;
+    }
+
+    void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access, std::uint64_t publication) {
         for (PageSpan* span : {&arena, &image, &window}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
@@ -870,7 +881,10 @@ struct PageStates {
             if (span == &arena && GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(last - first))) continue;
 #endif
             span->store(first, last, value);
-            if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access) span->forget(first, static_cast<std::size_t>(last - first));
+            if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access ||
+                GuestWriteWatch::GuestWriteWatchPublicationGeneration_nid_postfix() != publication) {
+                span->forget(first, static_cast<std::size_t>(last - first));
+            }
         }
     }
 
@@ -1088,6 +1102,7 @@ template <class Emit>
 bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
     auto& pages = Pages();
     pages.initialize();
+    const auto publication = pages.syncPublication();
     const auto end = address + bytes;
     auto cursor = address;
     while (cursor < end) {
@@ -1132,7 +1147,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool committed = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
         const bool readable = committed && readableProtection(protection);
         const bool writable = readable && writableProtection(protection);
-        if ((memory.Protect & PAGE_GUARD) == 0) pages.record(base, regionEnd, readable, writable, generation, access);
+        if ((memory.Protect & PAGE_GUARD) == 0) pages.record(base, regionEnd, readable, writable, generation, access, publication);
         const auto next = std::min(end, regionEnd);
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
@@ -1141,7 +1156,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const auto access = pages.accessSerial.load(std::memory_order_acquire);
         const auto recordRun = [&](std::uintptr_t next, bool readable, bool writable) {
             constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
-            pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access);
+            pages.record(cursor & ~mask, (next + mask) & ~mask, readable, writable, generation, access, publication);
         };
         if (const int fd = HostMapping::QueryFd(); fd >= 0) {
             procmap_query query{};

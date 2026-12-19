@@ -77,6 +77,9 @@ char g_unavailableReason[192];
 thread_local char t_registrationFailure[192];
 
 void noteReadTrapProtectionChange(std::uintptr_t begin, std::uintptr_t end) noexcept;
+bool beginReadTrapPublication(std::uintptr_t begin, std::uintptr_t end) noexcept;
+void endReadTrapPublication() noexcept;
+std::atomic<std::uint64_t> g_publicationRestoreGeneration{0};
 
 class PublicationLock {
 public:
@@ -139,6 +142,7 @@ public:
         if (last <= first) return false;
         std::vector<PublicationRun> opened;
         _publicationState.lock();
+        startRecoveryWorker();
         if (_publicationRecovery.load(std::memory_order_acquire)) {
             if (!recoverPublicationLocked()) {
                 _publicationState.unlock();
@@ -179,6 +183,10 @@ public:
             _publicationState.unlock();
             return false;
         }
+        if (!beginReadTrapPublication(first, last)) {
+            _publicationState.unlock();
+            return false;
+        }
         _publicationBegin.store(first, std::memory_order_relaxed);
         _publicationEnd.store(last, std::memory_order_relaxed);
         publishPublicationRunsLocked(runs);
@@ -205,15 +213,19 @@ public:
 
     void abortPublicationLocked(const std::vector<PublicationRun>& opened) noexcept {
         bool restored = true;
+        bool anyRestored = false;
         for (const auto& run : opened) {
             if (::mprotect(reinterpret_cast<void*>(run.begin), run.end - run.begin, run.protection) != 0) restored = false;
+            else anyRestored = true;
         }
+        if (anyRestored) notePublicationRestored();
         if (restored) {
             for (const auto& run : opened) noteReadTrapProtectionChange(run.begin, run.end);
             recordPublicationRangeLocked();
             clearPublicationRunsLocked();
             _publicationRecovery.store(false, std::memory_order_release);
             _publication.store(false, std::memory_order_release);
+            endReadTrapPublication();
         } else {
             _publicationRecovery.store(true, std::memory_order_release);
         }
@@ -230,6 +242,7 @@ public:
             recordPublicationRangeLocked();
             _publicationRecovery.store(false, std::memory_order_release);
             _publication.store(false, std::memory_order_release);
+            endReadTrapPublication();
             _publicationState.unlock();
             return;
         }
@@ -243,10 +256,12 @@ public:
         for (const auto& run : runs) {
             if ((run.protection & PROT_WRITE) != 0) noteReadTrapProtectionChange(run.begin, run.end);
         }
+        notePublicationRestored();
         recordPublicationRangeLocked();
         clearPublicationRunsLocked();
         _publicationRecovery.store(false, std::memory_order_release);
         _publication.store(false, std::memory_order_release);
+        endReadTrapPublication();
         _publicationState.unlock();
     }
 
@@ -282,7 +297,7 @@ public:
         for (;;) {
             if (_publicationRecovery.load(std::memory_order_acquire)) {
                 if (publicationPageWritable(address)) return true;
-                if (!RecoverPublication()) return false;
+                if (!requestPublicationRecovery()) return false;
                 continue;
             }
             if (_publication.load(std::memory_order_acquire)) {
@@ -800,12 +815,7 @@ private:
     }
 
     bool publicationPageWritable(std::uintptr_t address) const noexcept {
-        try {
-            const auto protection = HostMapping::FindProtection(static_cast<std::uint64_t>(address), "write watch publication verify");
-            return protection && protection->writable;
-        } catch (...) {
-            return false;
-        }
+        return HostMapping::WritableNoThrow(static_cast<std::uint64_t>(address));
     }
 
     bool verifyPublicationRuns(std::span<const PublicationRun> runs) const noexcept {
@@ -863,11 +873,56 @@ private:
         }
     }
 
-    bool RecoverPublication() noexcept {
+    void notePublicationRestored() noexcept {
+        g_publicationRestoreGeneration.fetch_add(1, std::memory_order_release);
+    }
+
+    void startRecoveryWorker() noexcept {
+        if (_recoveryWorkerStarted.load(std::memory_order_acquire)) return;
+        if (sem_init(&_recoveryWake, 0, 0) != 0) return;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_t thread{};
+        const bool created = pthread_create(&thread, &attributes, [](void* watch) -> void* {
+            static_cast<Watch*>(watch)->recoveryLoop();
+            return nullptr;
+        }, this) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!created) {
+            sem_destroy(&_recoveryWake);
+            return;
+        }
+        _recoveryWorkerStarted.store(true, std::memory_order_release);
+    }
+
+    void recoveryLoop() noexcept {
+        pthread_setname_np(pthread_self(), "write watch recover");
+        for (;;) {
+            while (sem_wait(&_recoveryWake) != 0) {}
+            for (;;) {
+                const auto target = _recoveryRequests.load(std::memory_order_acquire);
+                if (_recoveryServed.load(std::memory_order_acquire) >= target) break;
+                _recoveryServed.store(target, std::memory_order_release);
+                if (_publicationRecovery.load(std::memory_order_acquire)) {
+                    _publicationState.lock();
+                    if (_publicationRecovery.load(std::memory_order_acquire)) static_cast<void>(recoverPublicationLocked());
+                    _publicationState.unlock();
+                }
+                _recoveryCompleted.store(target, std::memory_order_release);
+            }
+        }
+    }
+
+    bool requestPublicationRecovery() noexcept {
+        if (!_recoveryWorkerStarted.load(std::memory_order_acquire)) return false;
+        const auto request = _recoveryRequests.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (sem_post(&_recoveryWake) != 0) return false;
         timespec started{};
         static_cast<void>(clock_gettime(CLOCK_MONOTONIC, &started));
         for (;;) {
-            if (_publicationState.tryLock()) break;
+            if (!_publicationRecovery.load(std::memory_order_acquire)) return true;
+            if (_recoveryCompleted.load(std::memory_order_acquire) >= request) return false;
             timespec now{};
             if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - started.tv_sec >= 2) return false;
 #if defined(__x86_64__)
@@ -876,13 +931,6 @@ private:
             sched_yield();
 #endif
         }
-        if (!_publicationRecovery.load(std::memory_order_acquire)) {
-            _publicationState.unlock();
-            return true;
-        }
-        const bool recovered = recoverPublicationLocked();
-        _publicationState.unlock();
-        return recovered;
     }
 
     bool recoverPublicationLocked() noexcept {
@@ -891,6 +939,7 @@ private:
             recordPublicationRangeLocked();
             _publicationRecovery.store(false, std::memory_order_release);
             _publication.store(false, std::memory_order_release);
+            endReadTrapPublication();
             return true;
         }
         const std::span<const PublicationRun> runs(_publicationSnapshot.data(), count);
@@ -899,10 +948,12 @@ private:
         for (const auto& run : runs) {
             if ((run.protection & PROT_WRITE) != 0) noteReadTrapProtectionChange(run.begin, run.end);
         }
+        notePublicationRestored();
         recordPublicationRangeLocked();
         clearPublicationRunsLocked();
         _publicationRecovery.store(false, std::memory_order_release);
         _publication.store(false, std::memory_order_release);
+        endReadTrapPublication();
         return true;
     }
 
@@ -1009,6 +1060,11 @@ private:
     std::multimap<std::uintptr_t, Link> _links;
     std::uintptr_t _linkBytes = 0;
     PublicationLock _publicationState;
+    sem_t _recoveryWake{};
+    std::atomic<bool> _recoveryWorkerStarted{false};
+    std::atomic<std::uint64_t> _recoveryRequests{0};
+    std::atomic<std::uint64_t> _recoveryServed{0};
+    std::atomic<std::uint64_t> _recoveryCompleted{0};
     std::atomic<bool> _publication{false};
     std::atomic<bool> _publicationRecovery{false};
     std::atomic<std::uintptr_t> _publicationBegin{0};
@@ -1073,6 +1129,25 @@ public:
         return *traps;
     }
 
+    bool BeginPublicationGuard(std::uintptr_t begin, std::uintptr_t end) {
+        const std::lock_guard protocol(_protocol);
+        const std::lock_guard lock(_lock);
+        if (_publicationActive && begin < _publicationEnd && _publicationBegin < end) return false;
+        for (const auto& trap : _traps)
+            if (trap.first < end && begin < trap.last) return false;
+        _publicationBegin = begin;
+        _publicationEnd = end;
+        _publicationActive = true;
+        return true;
+    }
+
+    void EndPublicationGuard() {
+        const std::lock_guard protocol(_protocol);
+        const std::lock_guard lock(_lock);
+        _publicationActive = false;
+        _publicationBegin = _publicationEnd = 0;
+    }
+
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
@@ -1130,15 +1205,18 @@ public:
         if (end <= begin || _resolver.load(std::memory_order_acquire) == nullptr) return false;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
+        const std::lock_guard protocol(_protocol);
         const auto held = [&] { return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; }); };
         {
             const std::lock_guard lock(_lock);
+            if (publicationOverlapsLocked(first, last)) return false;
             if (held()) return true;
         }
         if (!Watch::Get().Covers(first, last)) return false;
         learn(first, last);
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
+        if (publicationOverlapsLocked(first, last)) return false;
         if (held()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
@@ -1156,7 +1234,9 @@ public:
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const std::lock_guard protocol(_protocol);
         const std::lock_guard lock(_lock);
+        if (publicationOverlapsLocked(pageStart(begin), pageEnd(end))) return;
         const auto found = std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
         if (found == _traps.end()) return;
         const auto released = std::move(*found);
@@ -1526,6 +1606,10 @@ private:
         return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first <= page && page < trap.last && trap.open[(page - trap.first) / PageBytes] == 0; });
     }
 
+    bool publicationOverlapsLocked(std::uintptr_t begin, std::uintptr_t end) const {
+        return _publicationActive && begin < _publicationEnd && _publicationBegin < end;
+    }
+
     bool ownedBy(std::uintptr_t page, pid_t thread) const {
         return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == thread && trap.first <= page && page < trap.last; });
     }
@@ -1608,7 +1692,11 @@ private:
         for (const auto& [first, last] : known) _protections.emplace(first, Protection{last, protection});
     }
 
+    TrapLock _protocol;
     TrapLock _lock;
+    bool _publicationActive = false;
+    std::uintptr_t _publicationBegin = 0;
+    std::uintptr_t _publicationEnd = 0;
     std::vector<Trap> _traps;
     std::atomic<std::uint64_t> _dropped{1};
     std::map<std::uintptr_t, Protection> _protections;
@@ -1631,6 +1719,14 @@ private:
 
 void noteReadTrapProtectionChange(std::uintptr_t begin, std::uintptr_t end) noexcept {
     ReadTraps::Get().NoteProtectionChange(begin, end);
+}
+
+bool beginReadTrapPublication(std::uintptr_t begin, std::uintptr_t end) noexcept {
+    return ReadTraps::Get().BeginPublicationGuard(begin, end);
+}
+
+void endReadTrapPublication() noexcept {
+    ReadTraps::Get().EndPublicationGuard();
 }
 
 const bool g_trapsOpened = (ReadTraps::Get(), true);
@@ -2998,6 +3094,14 @@ bool GuestWriteWatchBeginPublication_nid_no_patch(std::uintptr_t address, std::s
 void GuestWriteWatchEndPublication_nid_no_patch() {
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
     Watch::Get().EndPublication();
+#endif
+}
+
+std::uint64_t GuestWriteWatchPublicationGeneration_nid_postfix() {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return g_publicationRestoreGeneration.load(std::memory_order_acquire);
+#else
+    return 0;
 #endif
 }
 
